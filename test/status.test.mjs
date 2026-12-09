@@ -151,3 +151,44 @@ test("CLI render writes index.html and status.json", () => {
   assert.equal(j.probes.length, 4);
   assert.equal(j.probes[0].uptime24h, 1);
 });
+
+import { alertsFor, alertRecipients, alertEmail } from "../src/status.mjs";
+
+const one = [PROBES[0]];
+const h = (...states) => states.map((st, i) => ({ t: new Date(Date.UTC(2026, 11, 9, 0, i * 5)).toISOString(), results: [{ id: "console", status: st, code: st === "down" ? 503 : 200, ms: 100 }] }));
+
+test("alerts: one failed check never alerts", () => {
+  assert.deepEqual(alertsFor(h("up", "down"), one), []);
+  assert.deepEqual(alertsFor(h("down"), one), []);
+});
+
+test("alerts: two failed checks in a row alert once, not again while it stays down", () => {
+  const a = alertsFor(h("up", "down", "down"), one);
+  assert.equal(a.length, 1);
+  assert.equal(a[0].kind, "down");
+  assert.equal(a[0].since, h("up", "down", "down")[1].t);
+  assert.deepEqual(alertsFor(h("up", "down", "down", "down"), one), []);
+  assert.equal(alertsFor(h("down", "down"), one)[0].kind, "down");
+});
+
+test("alerts: recovery after an alerted outage, not after a single blip", () => {
+  const a = alertsFor(h("up", "down", "down", "down", "up"), one);
+  assert.equal(a.length, 1);
+  assert.equal(a[0].kind, "recovered");
+  assert.deepEqual(alertsFor(h("up", "down", "up"), one), []);
+  assert.deepEqual(alertsFor(h("up", "down", "down", "up", "up"), one), []);
+  // slow counts as answering
+  assert.equal(alertsFor(h("down", "down", "degraded"), one)[0].kind, "recovered");
+});
+
+test("alert recipients: comma list, de-duplicated, invalid entries dropped, empty means nobody", () => {
+  assert.deepEqual(alertRecipients({ ALERT_EMAILS: " A@x.io, a@x.io,b@y.io,, nope " }), ["a@x.io", "b@y.io"]);
+  assert.deepEqual(alertRecipients({}), []);
+});
+
+test("alert email: subject names what is down, body links the page", () => {
+  const e = alertEmail(alertsFor(h("up", "down", "down"), one));
+  assert.match(e.subject, /DOWN: Console sign-in/);
+  assert.match(e.text, /failed 2 checks in a row/);
+  assert.match(e.text, /status\.drums\.run/);
+});

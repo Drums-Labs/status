@@ -2,6 +2,7 @@
 //
 //   node src/status.mjs probe  --history data/history.jsonl     probe every target, append one line, prune to 7 days
 //   node src/status.mjs render --history data/history.jsonl --out site
+//   node src/status.mjs alert  --history data/history.jsonl     email ALERT_EMAILS when a probe fails twice in a row, and when it recovers
 //
 // History is JSON Lines, one line per run: {"t":"<ISO UTC>","results":[{"id","status","code","ms","error"?}]}.
 // status is "up", "degraded" (answered correctly but slower than SLOW_MS) or "down" (wrong answer, 5xx, timeout,
@@ -96,6 +97,53 @@ export function summarize(history, nowMs, probes = PROBES) {
   });
 }
 
+/**
+ * Alerts from the history, with no state of their own. A probe alerts "down" on the run where its last two checks are
+ * both down and the check before them was not (one email per outage), and "recovered" on the first check that is not
+ * down after two or more down in a row. FAILS_TO_ALERT = 2: one failed check (a blip, a slow runner) never emails.
+ */
+export const FAILS_TO_ALERT = 2;
+export function alertsFor(history, probes = PROBES, n = FAILS_TO_ALERT) {
+  const out = [];
+  for (const p of probes) {
+    const rows = history.map((e) => ({ t: e.t, r: e.results.find((r) => r.id === p.id) })).filter((x) => x.r);
+    if (rows.length < n) continue;
+    const down = (x) => x.r.status === "down";
+    const last = rows.at(-1);
+    const tail = rows.slice(-n);
+    const before = rows.at(-n - 1);
+    if (tail.every(down) && (!before || !down(before))) {
+      out.push({ id: p.id, name: p.name, url: p.url, kind: "down", since: tail[0].t, last: { t: last.t, ...last.r } });
+    } else if (!down(last)) {
+      // count the run of downs just before the last check
+      let k = 0;
+      for (let i = rows.length - 2; i >= 0 && down(rows[i]); i--) k++;
+      if (k >= n) out.push({ id: p.id, name: p.name, url: p.url, kind: "recovered", since: rows[rows.length - 1 - k].t, last: { t: last.t, ...last.r } });
+    }
+  }
+  return out;
+}
+
+/** Recipients from ALERT_EMAILS (comma-separated), trimmed, lowercased, de-duplicated. Empty: nobody is emailed. */
+export function alertRecipients(env = process.env) {
+  return [...new Set((env.ALERT_EMAILS ?? "").split(",").map((s) => s.trim().toLowerCase()).filter((s) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(s)))];
+}
+
+export function alertEmail(alerts) {
+  const downs = alerts.filter((a) => a.kind === "down");
+  const subject = downs.length
+    ? `[Drums status] DOWN: ${downs.map((a) => a.name).join(", ")}`
+    : `[Drums status] Recovered: ${alerts.map((a) => a.name).join(", ")}`;
+  const lines = alerts.map((a) => {
+    const d = a.last.error ? a.last.error : `HTTP ${a.last.code ?? "-"} in ${a.last.ms} ms`;
+    return a.kind === "down"
+      ? `DOWN  ${a.name} (${a.url}): failed ${FAILS_TO_ALERT} checks in a row since ${a.since}. Last: ${d}.`
+      : `UP    ${a.name} (${a.url}): answering again at ${a.last.t} (down since ${a.since}). Last: ${d}.`;
+  });
+  const text = `${lines.join("\n")}\n\nStatus page: https://status.drums.run\n`;
+  return { subject, text };
+}
+
 export function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
@@ -143,7 +191,7 @@ footer,.sub{color:var(--muted);font-size:13px}footer{margin-top:24px}a{color:inh
 </style></head>
 <body><main>
 <h1>Drums status</h1>
-<p class="sub">Checked every 5 minutes from GitHub Actions, outside the Drums hosts, console and database. Last check: ${updated ? escapeHtml(updated.replace(/\.\d+Z$/, "Z")) + " UTC" : "none yet"}.</p>
+<p class="sub">Checked every 5 minutes from GitHub Actions, outside the Drums hosts, console and database. Two failed checks in a row email the team. Last check: ${updated ? escapeHtml(updated.replace(/\.\d+Z$/, "Z")) + " UTC" : "none yet"}.</p>
 <div class="overall ${overall[0]}">${overall[1]}</div>
 ${rows}
 <footer>Up: the expected answer within ${SLOW_MS / 1000} s. Slow: the expected answer, after more than ${SLOW_MS / 1000} s. Down: a wrong answer, a 5xx, or no answer within ${TIMEOUT_MS / 1000} s. Uptime counts Up and Slow. The bar shows the last ${STRIP_CHECKS} checks, oldest first. Machine-readable: <a href="status.json">status.json</a>.</footer>
@@ -175,8 +223,26 @@ async function main() {
     writeFileSync(join(out, "index.html"), renderPage(history, nowMs));
     writeFileSync(join(out, "status.json"), JSON.stringify({ updated: history.at(-1)?.t ?? null, probes: summarize(history, nowMs) }, null, 2) + "\n");
     console.log(`wrote ${out}/index.html and ${out}/status.json from ${history.length} checks`);
+  } else if (cmd === "alert") {
+    const alerts = alertsFor(history);
+    if (!alerts.length) { console.log("alert: nothing to send"); return; }
+    const to = alertRecipients();
+    const { subject, text } = alertEmail(alerts);
+    console.log(subject);
+    if (!to.length || !process.env.RESEND_API_KEY) {
+      console.error("alert: ALERT_EMAILS or RESEND_API_KEY is not set; nobody was emailed");
+      process.exit(1);
+    }
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { authorization: `Bearer ${process.env.RESEND_API_KEY}`, "content-type": "application/json", "user-agent": "drums-status-probe" },
+      body: JSON.stringify({ from: "Drums status <no-reply@mail.drums.run>", to, subject, text }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (!res.ok) { console.error(`alert: Resend answered ${res.status}: ${(await res.text()).slice(0, 300)}`); process.exit(1); }
+    console.log(`alert: emailed ${to.length} recipient(s)`);
   } else {
-    console.error("usage: node src/status.mjs probe|render [--history FILE] [--out DIR]");
+    console.error("usage: node src/status.mjs probe|render|alert [--history FILE] [--out DIR]");
     process.exit(2);
   }
 }
