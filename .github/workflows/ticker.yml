@@ -1,0 +1,38 @@
+# Keeps the status checks at one every 5 minutes. GitHub runs a "*/5 * * * *" schedule only every few hours in
+# practice (seen 2026-12-05 to 12-09: 3 to 9 hours apart), so this job dispatches status.yml every 5 minutes for about
+# 5 h 50 min, then dispatches itself again. GITHUB_TOKEN may start workflow_dispatch runs. The hourly schedule restarts
+# the chain if it ever breaks; the concurrency group keeps one ticker at a time. Public repository: runner minutes are
+# free.
+name: ticker
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: ticker
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Dispatch status.yml every 5 minutes
+        run: |
+          end=$(( $(date +%s) + 350 * 60 ))
+          while [ "$(date +%s)" -lt "$end" ]; do
+            gh workflow run status.yml --ref main || echo "dispatch failed; next try in 5 minutes"
+            sleep 300
+          done
+      - name: Start the next ticker
+        if: always()
+        run: gh workflow run ticker.yml --ref main

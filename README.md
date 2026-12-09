@@ -6,7 +6,7 @@ stack showed it).
 
 ## What is checked
 
-Every 5 minutes (`.github/workflows/status.yml`), from GitHub's runners:
+Every 5 minutes (`.github/workflows/status.yml`, dispatched by `.github/workflows/ticker.yml`), from GitHub's runners:
 
 | probe | URL | counts as up |
 |---|---|---|
@@ -22,6 +22,25 @@ the history, not a Down.
 
 History: the `data` branch holds `history.jsonl` (one line per run) in a single commit that each run replaces, pruned
 to 7 days. The page (`index.html`) and `status.json` are rebuilt from it on every run.
+
+## Why a ticker
+
+GitHub ran the `*/5` schedule only every 3 to 9 hours (2026-12-05 to 12-09), so the page said "every 5 minutes" while
+its last check was hours old. `ticker.yml` runs one job of about 5 h 50 min that dispatches `status.yml` every 5
+minutes, then dispatches itself. `GITHUB_TOKEN` is allowed to start `workflow_dispatch` runs, so no extra secret is
+needed. Its hourly schedule restarts the chain if it breaks. To stop the checks, disable `ticker` and `status` under
+Actions.
+
+## Alerts
+
+`node src/status.mjs alert` reads the history after each probe. It emails when a probe has failed two checks in a row
+(once per outage) and again when it answers after such an outage. One failed check never emails.
+
+- Recipients: repository variable `ALERT_EMAILS`, comma-separated. Today: the owner. **Slot for Harun (cofounder):
+  add his address to `ALERT_EMAILS` when it is confirmed**, for example `gh variable set ALERT_EMAILS --body
+  "sahil@drums.run,ADDRESS" -R Drums-Labs/status`.
+- Sender: Resend, from `no-reply@mail.drums.run` (the console's verified domain), with secret `RESEND_API_KEY`.
+- A failed send marks the step failed in the run (it is `continue-on-error`, so the page still updates).
 
 ## Code
 

@@ -6,7 +6,10 @@
 # Pages: the deploy job runs only when the repository variable PAGES_ENABLED is "true" (set it after turning Pages on
 # with source "GitHub Actions"); until then the probe and the history still run and the page is kept as an artifact.
 # Secret SUPABASE_ANON_KEY is optional (the public anon key; the REST probe works without it, answering 401).
-# GitHub may delay or skip scheduled runs under load; a missing check shows as a gap, not as down.
+# GitHub runs a "*/5" schedule only every few hours in practice, so ticker.yml dispatches this workflow every 5 minutes;
+# the schedule below stays as a backstop. A missing check shows as a gap, not as down.
+# Alerts: when a probe fails twice in a row (and when it recovers), `alert` emails ALERT_EMAILS (repository variable,
+# comma-separated) through Resend (secret RESEND_API_KEY). An alert that cannot be sent does not stop the page.
 name: status
 
 on:
@@ -56,6 +59,12 @@ jobs:
           tree=$(printf '100644 blob %s\thistory.jsonl\n' "$blob" | git mktree)
           commit=$(git commit-tree "$tree" -m "status history $(date -u +%Y-%m-%dT%H:%M:%SZ)")
           git push --quiet --force origin "$commit:refs/heads/data"
+      - name: Alert (two failed checks in a row, or a recovery)
+        continue-on-error: true
+        run: node src/status.mjs alert --history data/history.jsonl
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          ALERT_EMAILS: ${{ vars.ALERT_EMAILS }}
       - name: Render page
         run: node src/status.mjs render --history data/history.jsonl --out site
       - uses: actions/upload-pages-artifact@v3
