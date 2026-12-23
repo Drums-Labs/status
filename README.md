@@ -9,6 +9,7 @@ Every 5 minutes, from GitHub's runners:
 
 - the console sign-in page
 - the API gateways (`/gw/healthz`)
+- the models API (`/health`)
 - the control-plane database's REST endpoint
 
 A check is **up** if it gets the expected answer within 3 s, **slow** if it gets it later, and **down** on a wrong

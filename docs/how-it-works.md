@@ -23,6 +23,8 @@ in a row (once per outage) and again when the probe recovers. A single failed ch
 
 - Recipients: the repository variable `ALERT_EMAILS`, comma-separated.
 - Sender: Resend, using the secret `RESEND_API_KEY`.
+- Checks that email but are not on the page: the secret `PRIVATE_PROBES`, a JSON list of `{id, name, url}`. The history
+  and the logs name them by id only.
 - A failed send marks the step failed, but the step is `continue-on-error`, so the page still updates.
 
 ## Setting it up on a new repository
