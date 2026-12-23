@@ -21,14 +21,33 @@ const SUPABASE_REST = "https://eqaqsuesgrzvtrhdjrok.supabase.co/rest/v1/";
 /**
  * accept(code) says whether an HTTP answer is a correct one. The Supabase REST endpoint counts as answering for any
  * status below 500 (without a key it answers 401, which still proves the API layer responds; the 2026-11-16 outage
- * showed timeouts and 5xx).
+ * showed timeouts and 5xx). `body`: the answer must also contain this.
  */
 export const PROBES = [
   { id: "console", name: "Console sign-in", url: "https://console.drums.run/sign-in", accept: (c) => c === 200 },
   { id: "gw-beta", name: "Gateway beta.drums.run", url: "https://beta.drums.run/gw/healthz", accept: (c) => c === 200 },
   { id: "gw-lab", name: "Gateway lab.drums.run", url: "https://lab.drums.run/gw/healthz", accept: (c) => c === 200 },
+  { id: "models", name: "Models API models.drums.run", url: "https://models.drums.run/health", accept: (c) => c === 200, body: /"ok":\s*true/ },
   { id: "supabase", name: "Control-plane database (Supabase REST)", url: SUPABASE_REST, accept: (c) => c < 500, supabase: true },
 ];
+
+/**
+ * Checks of our own that email us but are not on the page: PRIVATE_PROBES (secret), a JSON list of {id, name, url}.
+ * 200 is up. This repository, its logs and its history are public, so only the id and the result are written down.
+ */
+export function privateProbes(env = process.env) {
+  if (!env.PRIVATE_PROBES?.trim()) return [];
+  let list;
+  try {
+    list = JSON.parse(env.PRIVATE_PROBES);
+  } catch {
+    throw new Error("PRIVATE_PROBES is not JSON"); // never the parser's message: it quotes the value
+  }
+  return list.map(({ id, name, url }) => {
+    if (!/^[a-z0-9-]{1,20}$/.test(id ?? "") || !name || !String(url).startsWith("https://")) throw new Error("PRIVATE_PROBES: each entry needs an id, a name and an https url");
+    return { id, name, url, accept: (c) => c === 200, private: true };
+  });
+}
 
 export function classify({ code, ms, error }, accept, slowMs = SLOW_MS) {
   if (error || code == null || !accept(code)) return "down";
@@ -47,9 +66,11 @@ export async function probeOne(probe, { fetchImpl = fetch, timeoutMs = TIMEOUT_M
   try {
     const res = await fetchImpl(probe.url, { headers, signal: AbortSignal.timeout(timeoutMs), redirect: "follow" });
     code = res.status;
-    try { await res.arrayBuffer(); } catch { /* body read errors do not change the status code */ }
+    let text = "";
+    try { text = await res.text(); } catch { /* body read errors do not change the status code */ }
+    if (probe.body && probe.accept(code) && !probe.body.test(text)) error = "wrong answer";
   } catch (e) {
-    error = e?.name === "TimeoutError" || e?.name === "AbortError" ? `timeout after ${timeoutMs} ms` : String(e?.cause?.code || e?.message || e);
+    error = e?.name === "TimeoutError" || e?.name === "AbortError" ? `timeout after ${timeoutMs} ms` : probe.private ? String(e?.cause?.code ?? "network error") : String(e?.cause?.code || e?.message || e);
   }
   const ms = Math.round(now() - t0);
   const out = { id: probe.id, status: classify({ code, ms, error }, probe.accept), code, ms };
@@ -210,7 +231,7 @@ async function main() {
   const history = existsSync(histPath) ? parseHistory(readFileSync(histPath, "utf8")) : [];
   const nowMs = Date.now();
   if (cmd === "probe") {
-    const results = await probeAll();
+    const results = await probeAll([...PROBES, ...privateProbes()]);
     const entry = { t: new Date(nowMs).toISOString(), results };
     const kept = prune([...history, entry], nowMs);
     mkdirSync(dirname(histPath), { recursive: true });
@@ -224,11 +245,11 @@ async function main() {
     writeFileSync(join(out, "status.json"), JSON.stringify({ updated: history.at(-1)?.t ?? null, probes: summarize(history, nowMs) }, null, 2) + "\n");
     console.log(`wrote ${out}/index.html and ${out}/status.json from ${history.length} checks`);
   } else if (cmd === "alert") {
-    const alerts = alertsFor(history);
+    const alerts = alertsFor(history, [...PROBES, ...privateProbes()]);
     if (!alerts.length) { console.log("alert: nothing to send"); return; }
     const to = alertRecipients();
     const { subject, text } = alertEmail(alerts);
-    console.log(subject);
+    console.log(`alert: ${alerts.map((a) => `${a.id} ${a.kind}`).join(", ")}`);
     if (!to.length || !process.env.RESEND_API_KEY) {
       console.error("alert: ALERT_EMAILS or RESEND_API_KEY is not set; nobody was emailed");
       process.exit(1);

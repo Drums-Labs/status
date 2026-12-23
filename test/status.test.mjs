@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PROBES, classify, probeOne, parseHistory, prune, summarize, renderPage, escapeHtml, SLOW_MS } from "../src/status.mjs";
+import { PROBES, privateProbes, classify, probeOne, parseHistory, prune, summarize, renderPage, escapeHtml, SLOW_MS } from "../src/status.mjs";
 
 const ok200 = (c) => c === 200;
 const lt500 = (c) => c < 500;
@@ -21,11 +21,12 @@ test("classify: expected answer, slow answer, wrong answer, error", () => {
   assert.equal(classify({ code: 504, ms: 100 }, lt500), "down");
 });
 
-test("the four probes: console sign-in, both gateways, Supabase REST", () => {
+test("the probes: console sign-in, both gateways, the models API, Supabase REST", () => {
   assert.deepEqual(PROBES.map((p) => p.url), [
     "https://console.drums.run/sign-in",
     "https://beta.drums.run/gw/healthz",
     "https://lab.drums.run/gw/healthz",
+    "https://models.drums.run/health",
     "https://eqaqsuesgrzvtrhdjrok.supabase.co/rest/v1/",
   ]);
 });
@@ -67,9 +68,9 @@ test("probeOne sends the Supabase anon key only to Supabase, only when set", asy
   const seen = [];
   const fetchImpl = async (url, { headers }) => { seen.push([url, headers]); return new Response("", { status: 200 }); };
   const env = { SUPABASE_ANON_KEY: "anon-test" };
-  await probeOne(PROBES[3], { fetchImpl, env });
+  await probeOne(PROBES.find((p) => p.supabase), { fetchImpl, env });
   await probeOne(PROBES[0], { fetchImpl, env });
-  await probeOne(PROBES[3], { fetchImpl, env: {} });
+  await probeOne(PROBES.find((p) => p.supabase), { fetchImpl, env: {} });
   assert.equal(seen[0][1].apikey, "anon-test");
   assert.equal(seen[0][1].authorization, "Bearer anon-test");
   assert.equal(seen[1][1].apikey, undefined);
@@ -148,7 +149,7 @@ test("CLI render writes index.html and status.json", () => {
   execFileSync(process.execPath, [new URL("../src/status.mjs", import.meta.url).pathname, "render", "--history", join(d, "h.jsonl"), "--out", join(d, "site")]);
   assert.match(readFileSync(join(d, "site/index.html"), "utf8"), /All services are answering|Some services/);
   const j = JSON.parse(readFileSync(join(d, "site/status.json"), "utf8"));
-  assert.equal(j.probes.length, 4);
+  assert.equal(j.probes.length, PROBES.length);
   assert.equal(j.probes[0].uptime24h, 1);
 });
 
@@ -191,4 +192,27 @@ test("alert email: subject names what is down, body links the page", () => {
   assert.match(e.subject, /DOWN: Console sign-in/);
   assert.match(e.text, /failed 2 checks in a row/);
   assert.match(e.text, /status\.drums\.run/);
+});
+
+test("the models API must say it is ok, not only answer 200", async () => {
+  const models = PROBES.find((p) => p.id === "models");
+  const answer = (body) => probeOne(models, { fetchImpl: async () => new Response(body, { status: 200 }), now: clock(0, 50) });
+  assert.equal((await answer('{"ok":true}')).status, "up");
+  assert.deepEqual(await answer('{"ok":false}'), { id: "models", status: "down", code: 200, ms: 50, error: "wrong answer" });
+});
+
+test("private probes email but stay off the page, and nothing public says what they are", async () => {
+  const [p] = privateProbes({ PRIVATE_PROBES: JSON.stringify([{ id: "internal-1", name: "The secret loop", url: "https://secret.example/x" }]) });
+  const bad = async () => { throw new TypeError("could not reach https://secret.example/x"); };
+  const r = await probeOne(p, { fetchImpl: bad, now: clock(0, 5) });
+  assert.deepEqual(r, { id: "internal-1", status: "down", code: null, ms: 5, error: "network error" });
+  const history = [0, 1, 2].map((i) => ({ t: new Date(DAY + i * 300_000).toISOString(), results: [i === 0 ? { id: p.id, status: "up", code: 200, ms: 5 } : r] }));
+  assert.ok(!/secret|internal-1/.test(renderPage(history, DAY + 900_000)));
+  assert.match(alertEmail(alertsFor(history, [p])).subject, /The secret loop/);
+});
+
+test("private probes: none without the secret, and a bad value never shows in the error", () => {
+  assert.deepEqual(privateProbes({}), []);
+  assert.throws(() => privateProbes({ PRIVATE_PROBES: "secret-value" }), (e) => !/secret-value/.test(e.message));
+  assert.throws(() => privateProbes({ PRIVATE_PROBES: '[{"id":"a","name":"b","url":"http://x"}]' }), /https/);
 });
