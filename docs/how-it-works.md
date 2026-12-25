@@ -25,6 +25,9 @@ in a row (once per outage) and again when the probe recovers. A single failed ch
 - Sender: Resend, using the secret `RESEND_API_KEY`.
 - Checks that email but are not on the page: the secret `PRIVATE_PROBES`, a JSON list of `{id, name, url}`. The history
   and the logs name them by id only.
+  A check like this is up when it answers 200. If a failing answer holds `{"problems": ["..."]}`, the email lists them;
+  they are asked for again when the email is sent and never written down. While such a check stays down, it emails again
+  once a day. Add an address only once it is live: until it answers 200, it counts as down.
 - A failed send marks the step failed, but the step is `continue-on-error`, so the page still updates.
 
 ## Setting it up on a new repository
