@@ -216,3 +216,31 @@ test("private probes: none without the secret, and a bad value never shows in th
   assert.throws(() => privateProbes({ PRIVATE_PROBES: "secret-value" }), (e) => !/secret-value/.test(e.message));
   assert.throws(() => privateProbes({ PRIVATE_PROBES: '[{"id":"a","name":"b","url":"http://x"}]' }), /https/);
 });
+
+test("a private check that stays down emails again once a day, a public one doesn't", async () => {
+  const { alertsFor } = await import("../src/status.mjs");
+  const T = Date.parse("2026-01-01T00:00:00Z");
+  const at = (min, status) => ({ t: new Date(T + min * 60_000).toISOString(), results: [{ id: "x", status, code: status === "up" ? 200 : 503, ms: 9 }] });
+  const history = [at(0, "up")];
+  const mails = { true: [], false: [] };
+  for (let min = 5; min <= 50 * 60; min += 5) {
+    history.push(at(min, "down"));
+    for (const priv of [true, false]) if (alertsFor(history, [{ id: "x", name: "X", url: "https://x.example", private: priv }]).length) mails[priv].push(min);
+  }
+  assert.deepEqual(mails.true, [10, 5 + 24 * 60, 5 + 48 * 60]);
+  assert.deepEqual(mails.false, [10]);
+  history.push(at(50 * 60 + 5, "up"));
+  assert.equal(alertsFor(history, [{ id: "x", name: "X", url: "https://x.example", private: true }])[0].kind, "recovered");
+});
+
+test("the email of a private check says what is wrong; a public check, a broken answer and a dead address add nothing", async () => {
+  const { alertEmail, problemsOf } = await import("../src/status.mjs");
+  const down = { id: "x", name: "X", url: "https://x.example", kind: "down", since: "2026-01-01T00:00:00Z", last: { t: "2026-01-01T00:05:00Z", code: 503, ms: 9 }, private: true };
+  const answers = (body) => ({ fetchImpl: async () => new Response(body, { status: 503 }) });
+  const problems = await problemsOf(down, answers(JSON.stringify({ problems: ["it has not run", 7, "y".repeat(500)] })));
+  assert.deepEqual(problems, ["it has not run", "y".repeat(120)]);
+  assert.match(alertEmail([{ ...down, problems }]).text, /Last: HTTP 503 in 9 ms\.\n      - it has not run\n/);
+  assert.deepEqual(await problemsOf(down, answers("<html>")), []);
+  assert.deepEqual(await problemsOf(down, { fetchImpl: async () => { throw new Error("refused"); } }), []);
+  assert.deepEqual(await problemsOf({ ...down, private: undefined }, { fetchImpl: () => assert.fail("asked") }), []);
+});

@@ -124,6 +124,8 @@ export function summarize(history, nowMs, probes = PROBES) {
  * down after two or more down in a row. FAILS_TO_ALERT = 2: one failed check (a blip, a slow runner) never emails.
  */
 export const FAILS_TO_ALERT = 2;
+/** A private check has no page to look at, so while it stays down it emails again once a day. */
+export const REMIND_MS = 24 * 3_600_000;
 export function alertsFor(history, probes = PROBES, n = FAILS_TO_ALERT) {
   const out = [];
   for (const p of probes) {
@@ -134,7 +136,12 @@ export function alertsFor(history, probes = PROBES, n = FAILS_TO_ALERT) {
     const tail = rows.slice(-n);
     const before = rows.at(-n - 1);
     if (tail.every(down) && (!before || !down(before))) {
-      out.push({ id: p.id, name: p.name, url: p.url, kind: "down", since: tail[0].t, last: { t: last.t, ...last.r } });
+      out.push({ id: p.id, name: p.name, url: p.url, kind: "down", since: tail[0].t, last: { t: last.t, ...last.r }, private: p.private });
+    } else if (p.private && tail.every(down)) {
+      let k = rows.length - 1;
+      while (k > 0 && down(rows[k - 1])) k--;
+      const days = (x) => Math.floor((Date.parse(x.t) - Date.parse(rows[k].t)) / REMIND_MS);
+      if (days(last) > days(rows.at(-2))) out.push({ id: p.id, name: p.name, url: p.url, kind: "down", since: rows[k].t, last: { t: last.t, ...last.r }, private: true });
     } else if (!down(last)) {
       // count the run of downs just before the last check
       let k = 0;
@@ -150,6 +157,21 @@ export function alertRecipients(env = process.env) {
   return [...new Set((env.ALERT_EMAILS ?? "").split(",").map((s) => s.trim().toLowerCase()).filter((s) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(s)))];
 }
 
+/**
+ * What a private check says is wrong, for the email only: its answer may hold {"problems": ["..."]}. Asked again when the
+ * alert is sent, because the history is public and must not hold it. Never throws, and never logs.
+ */
+export async function problemsOf(alert, { fetchImpl = fetch, timeoutMs = TIMEOUT_MS } = {}) {
+  if (!alert.private || alert.kind !== "down") return [];
+  try {
+    const res = await fetchImpl(alert.url, { headers: { "user-agent": "drums-status-probe" }, signal: AbortSignal.timeout(timeoutMs) });
+    const { problems } = await res.json();
+    return Array.isArray(problems) ? problems.filter((x) => typeof x === "string").slice(0, 10).map((x) => x.slice(0, 120)) : [];
+  } catch {
+    return [];
+  }
+}
+
 export function alertEmail(alerts) {
   const downs = alerts.filter((a) => a.kind === "down");
   const subject = downs.length
@@ -158,7 +180,7 @@ export function alertEmail(alerts) {
   const lines = alerts.map((a) => {
     const d = a.last.error ? a.last.error : `HTTP ${a.last.code ?? "-"} in ${a.last.ms} ms`;
     return a.kind === "down"
-      ? `DOWN  ${a.name} (${a.url}): failed ${FAILS_TO_ALERT} checks in a row since ${a.since}. Last: ${d}.`
+      ? `DOWN  ${a.name} (${a.url}): failed ${FAILS_TO_ALERT} checks in a row since ${a.since}. Last: ${d}.${(a.problems ?? []).map((x) => `\n      - ${x}`).join("")}`
       : `UP    ${a.name} (${a.url}): answering again at ${a.last.t} (down since ${a.since}). Last: ${d}.`;
   });
   const text = `${lines.join("\n")}\n\nStatus page: https://status.drums.run\n`;
@@ -248,6 +270,7 @@ async function main() {
     const alerts = alertsFor(history, [...PROBES, ...privateProbes()]);
     if (!alerts.length) { console.log("alert: nothing to send"); return; }
     const to = alertRecipients();
+    for (const a of alerts) a.problems = await problemsOf(a);
     const { subject, text } = alertEmail(alerts);
     console.log(`alert: ${alerts.map((a) => `${a.id} ${a.kind}`).join(", ")}`);
     if (!to.length || !process.env.RESEND_API_KEY) {
